@@ -14,7 +14,8 @@ import Particles as Part
 
 class SimInit:
 
-    def __init__(self, m22, r_half, r_min, r_max_enclosing_frac, no_radius_bins, gal_name, r_cut_kpc=None):
+    def __init__(self, m22, r_half, r_min, r_max_enclosing_frac, no_radius_bins, gal_name, r_cut_kpc=None,
+                 precomp_file=None):
 
         self.m22 = m22
         self.r_half = r_half
@@ -29,9 +30,16 @@ class SimInit:
 
         self.gal_name = gal_name
 
-        cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "precomputed_wf", self.gal_name)
-        os.makedirs(cache_dir, exist_ok=True)
-        cache_suffix = f"m22_{float(self.m22):.6g}_rbins_{int(self.no_radius_bins)}"
+        # Cache suffix of a GravSphere-posterior halo written by
+        # Generating_m22_functions_SegII_grav.py, e.g.
+        # "m22_100_rbins_1000_M200_8052.23_c200_13.2743". None uses the
+        # default precomputed_wf/<gal_name>/ cache. A leading subfolder, e.g.
+        # "Dalal/m22_...", looks in precomputed_wf/<gal_name>/Dalal/.
+        self.precomp_file = precomp_file
+
+        precomp_subdir, cache_suffix = os.path.split(self.precomp_file)
+        cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "precomputed_wf", self.gal_name, precomp_subdir)
+
         self.r_j_r_fname = os.path.join(cache_dir, f"precomputed_R_j_r_{cache_suffix}.npz")
         self.pkl_fname   = os.path.join(cache_dir, f"precomputed_objs_{cache_suffix}.pkl")
 
@@ -41,6 +49,8 @@ class SimInit:
             'r_max_enclosing_frac': float(self.r_max_enclosing_frac),
             'no_radius_bins': int(self.no_radius_bins),
         }
+
+
 
 
     @staticmethod
@@ -787,6 +797,8 @@ class SimInit:
 
     def set_dt(self):
 
+        # dt set by either t_cross, t_beat or particle orbits 
+
         init_vels = jnp.asarray(self.init_vels)
 
         v_max = jnp.max(init_vels)
@@ -806,8 +818,15 @@ class SimInit:
         max_dE = jnp.max(energies) - jnp.min(energies)
         t_beat = 2 * jnp.pi / max_dE
 
+        t_orb = 2 * jnp.pi * self.r_orbits / init_vels
+
+        t_orb_min = jnp.min(t_orb) / 2
+
+        print(f"Minimum orbital period resolution: {t_orb_min * self.u.to_Myr:.3f} Myr")
         print(f"lambda_dB crossing time: {t_cross * self.u.to_Myr:.3f} Myr")
         print(f"Fastest beat period T_c: {t_beat * self.u.to_Myr:.3f} Myr")
+
+        #new_dt = jnp.minimum(jnp.minimum(t_cross, t_orb_min), t_beat) / self.dt_override
 
         new_dt = jnp.minimum(t_cross, t_beat) / self.dt_override
 

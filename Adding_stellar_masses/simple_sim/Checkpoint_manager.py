@@ -18,15 +18,20 @@ class Checkpoint_manager:
     def __init__(self, checkpoint_dir):
         self.checkpoint_dir = checkpoint_dir
 
+        # True if this run already wrote its final checkpoint, so the caller
+        # can skip initialisation entirely rather than resume at the last step.
+        self.finished = os.path.isfile(os.path.join(checkpoint_dir, 'checkpoint_final.pkl'))
+
     def save(self, particles, sim, time_step, no_time_steps, n_ramp_steps,
              final=False, cleanup_steps=True):
         """
         Saves every particle's full history plus the current step count
         and rebound's clock. final=True names the file distinctly, so a
-        finished run's checkpoint is never mistaken for a mid-run one, and
-        (unless cleanup_steps=False) deletes the intermediate step
-        checkpoints - the final one holds the full history, so they're
-        dead weight once the run has completed.
+        finished run's checkpoint is never mistaken for a mid-run one.
+        Unless cleanup_steps=False, once the new file is on disk every
+        older step checkpoint is deleted - each one holds the full history,
+        so only the newest is ever needed. A final save deletes all of
+        them, the final checkpoint itself superseding the last step one.
         """
         os.makedirs(self.checkpoint_dir, exist_ok=True)
         file_name = 'checkpoint_final.pkl' if final else f'checkpoint_step_{time_step}.pkl'
@@ -42,8 +47,8 @@ class Checkpoint_manager:
 
         # Write to a temporary file and rename, so a job killed mid-write
         # leaves the previous checkpoint intact rather than a truncated
-        # pickle. Matters most for the final save, where the step
-        # checkpoints are deleted immediately afterwards.
+        # pickle. Matters because the previous checkpoint is deleted
+        # immediately afterwards.
         tmp_path = path + '.tmp'
         with open(tmp_path, 'wb') as f:
             pickle.dump(state, f, protocol=pickle.HIGHEST_PROTOCOL)
@@ -54,17 +59,18 @@ class Checkpoint_manager:
         label = "Final checkpoint" if final else f"Checkpoint at step {time_step}"
         print(f"{label} saved: {path}", flush=True)
 
-        if final and cleanup_steps:
-            self._delete_step_checkpoints()
+        if cleanup_steps:
+            self._delete_step_checkpoints(keep=None if final else file_name)
 
-    def _delete_step_checkpoints(self):
+    def _delete_step_checkpoints(self, keep=None):
         """
-        Removes every checkpoint_step_*.pkl in checkpoint_dir. Only called
-        once checkpoint_final.pkl is safely on disk.
+        Removes every checkpoint_step_*.pkl in checkpoint_dir except keep
+        (the one just written). Only called once the new checkpoint is
+        safely on disk.
         """
         removed = 0
         for f in os.listdir(self.checkpoint_dir):
-            if f.startswith('checkpoint_step_') and f.endswith('.pkl'):
+            if f.startswith('checkpoint_step_') and f.endswith('.pkl') and f != keep:
                 try:
                     os.remove(os.path.join(self.checkpoint_dir, f))
                     removed += 1
@@ -72,7 +78,7 @@ class Checkpoint_manager:
                     # A failed cleanup shouldn't lose a completed run.
                     print(f"Could not delete {f}: {e}", flush=True)
         if removed:
-            print(f"Deleted {removed} intermediate checkpoint(s) in {self.checkpoint_dir}",
+            print(f"Deleted {removed} older step checkpoint(s) in {self.checkpoint_dir}",
                   flush=True)
 
     def load(self, particles, sim):

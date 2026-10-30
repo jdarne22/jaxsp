@@ -108,7 +108,7 @@ class StellarSimTDep:
                  compute_dtype, use_multi_gpu=True, L_out_frac=1.0,
                  use_merged_solver=True, chunk_batch_size=None, frozen=False, sph_sym=False,
                  r_cut_kpc=None, particle_chunk_size=None, particle_batch_size=None,
-                 poten_every=10):
+                 poten_every=10, precomp_file=None):
 
         self.gal_name = gal_name
         self.m22 = m22
@@ -144,7 +144,7 @@ class StellarSimTDep:
         self.sharding = SM.ShardingManager(use_multi_gpu)
 
         self.sim_init = Sim_init.SimInit(m22, r_half, r_min, r_max_enclosing_frac, no_radius_bins, gal_name,
-                                         r_cut_kpc=r_cut_kpc)
+                                         r_cut_kpc=r_cut_kpc, precomp_file=precomp_file)
 
         # SimInit's own methods (Run_initialisation, Setup_rebound, Particle_ICs, ...)
         # expect these on self - set them here rather than in SimInit.__init__
@@ -220,6 +220,10 @@ class StellarSimTDep:
             )
             
         self.checkpoint_manager = Checkpoint_manager.Checkpoint_manager(checkpoint_dir)
+
+        if self.checkpoint_manager.finished:
+            print(f"Final checkpoint already exists in {checkpoint_dir} - simulation already complete.", flush=True)
+            return
 
         # Which timestep the rho_lms currently on the GPU were built for -
         # None until the first build. Only the frozen path reads it.
