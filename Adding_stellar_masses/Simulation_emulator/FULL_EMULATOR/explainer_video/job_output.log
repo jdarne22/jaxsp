@@ -1,0 +1,36 @@
+[precompute] demo designs ...
+[precompute] file rows = 300, is LHS = True, min pair dist = 0.604
+[render] title: 120 frames
+[render] params: 216 frames
+[render] grid: 336 frames
+[render] random: 216 frames
+[render] rooks: 480 frames
+[render] eightd: 384 frames
+[render] goodbad: 264 frames
+[render] objective: 264 frames
+[render] mm_why: 480 frames
+[render] mm_build: 576 frames
+[render] phip: 336 frames
+[render] mm_bounds: 384 frames
+[render] mm_ties: 432 frames
+[render] mm_repulsion: 432 frames
+[render] mm_code: 480 frames
+[render] swap: 384 frames
+[render] fast: 384 frames
+[render] anneal: 384 frames
+[render] live: 407 frames
+[render] restarts: 168 frames
+[render] physical: 360 frames
+[render] check: 240 frames
+[render] corner: 336 frames
+[render] summary: 288 frames
+[done] /gpfs/home/jd925/Adding_stellar_masses/Simulation_emulator/FULL_EMULATOR/explainer_video/latin_hypercube_explainer.mp4
+
+====================================
+CPU Time used: 00:12:11
+CPU Percent: 123%
+Memory usage: 472736kb
+Approx Power usage: 0.0024000000000000002
+Walltime usage: 00:11:21
+
+====================================

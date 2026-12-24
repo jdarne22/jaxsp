@@ -12,6 +12,7 @@ import pickle
 from time import time
 
 from Sharding_manager import ShardingManager
+from precomp_progress import log, build_eigenstate_library
 
 import jaxsp as jsp
 
@@ -27,7 +28,19 @@ import gc
 
 sm = ShardingManager(use_multi_gpu=True)
 
-m22_list = [10, 50, 100, 250, 500, 750]
+
+ls_file = '/gpfs/home/jd925/Adding_stellar_masses/Simulation_emulator/Combined_ma_R0_emulator/best_latin_square_sample.txt'
+m22_all = np.loadtxt(ls_file, skiprows=1, usecols=0)
+
+idx = os.environ.get("PBS_ARRAY_INDEX")
+# Optional: LS_INDICES="3:7:14:15" maps array index 0,1,2,... onto those rows of the
+# latin square, so only selected points are rerun (submit with -J 0-<len-1>).
+# Use ':' as separator -- qsub -v splits its argument on commas.
+ls_subset = os.environ.get("LS_INDICES")
+if idx is not None and ls_subset:
+    idx = [s for s in ls_subset.replace(",", ":").split(":") if s.strip()][int(idx)].strip()
+m22_list = [m22_all[int(idx)]] if idx is not None else m22_all
+log(f"Latin-square row {idx} of {len(m22_all)}: m22 = {list(m22_list)}")
 R_bins = [1000]
 
 
@@ -38,7 +51,7 @@ for m22 in m22_list:
     for R_bin in R_bins:
 
         
-        print(f"Precomputing for m22={m22}, R_bin={R_bin}...")
+        log(f"Precomputing for m22={m22}, R_bin={R_bin}...")
 
         u = jsp.set_schroedinger_units(m22)
 
@@ -54,9 +67,9 @@ for m22 in m22_list:
         print(f"cNFWtides_params: {cNFWtides_params}")
 
 
-        cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "precomputed_wf", "SegII", 'Gravsphere')
+        cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "precomputed_wf", "SegII", 'Latin_square_ma_R0')
         os.makedirs(cache_dir, exist_ok=True)
-        cache_suffix = f"m22_{float(m22):.6g}_rbins_{int(R_bin)}_M200_{float(cNFWtides_params[0]):.6g}_c200_{float(cNFWtides_params[1]):.6g}"
+        cache_suffix = f"m22_{float(m22):.6g}_rbins_{int(R_bin)}_M200_{float(cNFWtides_params[0] * u.to_Msun):.6g}_c200_{float(cNFWtides_params[1]):.6g}"
         r_j_r_fname = os.path.join(cache_dir, f"precomputed_R_j_r_{cache_suffix}.npz")
         pkl_fname   = os.path.join(cache_dir, f"precomputed_objs_{cache_suffix}.pkl")
         y_lm_fname  = os.path.join(cache_dir, f"precomputed_Y_lm_{cache_suffix}.npz")
@@ -91,7 +104,7 @@ for m22 in m22_list:
         if os.path.isfile(r_j_r_fname):
             data = np.load(r_j_r_fname)
             if _cache_valid(data, cache_params) and 'l' in data.files:
-                print(f"Cache already v2 for m22={m22}, R_bin={R_bin}; skipping.")
+                log(f"Cache already v2 for m22={m22}, R_bin={R_bin}; skipping.")
                 Compute = False
             elif _cache_valid(data, cache_params):
                 print(f"Cache is v1 (float64, no embedded arrays); recomputing as v2...")
@@ -100,7 +113,7 @@ for m22 in m22_list:
 
         if Compute:
 
-            print("Initializing density parameters...")
+            log("Initializing density parameters...")
 
             density_params = jsp.init_core_NFW_tides_params_from_sample(cNFWtides_params)
 
@@ -109,7 +122,7 @@ for m22 in m22_list:
             rmax = jsp.enclosing_radius(r_max_enclosing_frac, density_params)
 
 
-            print("Initializing potential parameters...")
+            log("Initializing potential parameters...")
             potential_params = jsp.init_potential_params(density_params, rmin, rmax, N)
 
 
@@ -121,21 +134,23 @@ for m22 in m22_list:
             b = 10
 
 
-            print("Initializing eigenstate library...")
+            log("Initializing eigenstate library...")
             cpu = jax.devices('cpu')[0]
             with jax.default_device(cpu):
-                eigenstate_lib = jsp.init_eigenstate_library(potential_params, rmin, rmax, a, b, N)
-            print(f"  eigenstate_lib.J={eigenstate_lib.J}, J % {len(jax.devices())} devices = {eigenstate_lib.J % len(jax.devices())}")
+                # Same states/solver as jsp.init_eigenstate_library, built in chunks with progress lines
+                eigenstate_lib = build_eigenstate_library(potential_params, rmin, rmax, a, b, N)
+            log(f"  eigenstate_lib.J={eigenstate_lib.J}, J % {len(jax.devices())} devices = {eigenstate_lib.J % len(jax.devices())}")
 
             rmin = r_min * u.from_pc
 
             tol = 1e-7
-            print("Initializing wavefunction parameters...")
+            log("Initializing wavefunction parameters...")
             wavefunction_params = jsp.init_wavefunction_params(eigenstate_lib, density_params, rmin, rmax, tol, sharding_manager=sm)
 
 
             r = jnp.logspace(jnp.log10(rmin), jnp.log10(rmax), R_bin)
 
+            log("Evaluating R_j(r) on the radial grid...")
             Nj = eigenstate_lib.J
             chunk = 256
             R_j_r_chunks = []
@@ -162,6 +177,7 @@ for m22 in m22_list:
                     rmin=rmin, rmax=rmax, **cache_params)
             with open(pkl_fname, 'wb') as f:
                 pickle.dump({'eigenstate_lib': eigenstate_lib, 'wavefunction_params': wavefunction_params}, f)
+            log(f"Saved {r_j_r_fname}")
 
             del eigenstate_lib, wavefunction_params, R_j_r, potential_params, density_params, r
             gc.collect()

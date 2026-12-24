@@ -316,11 +316,33 @@ def _tridiagonal_solve_second_stage(dl, d, tu_, b):
     return result
 
 
+INVERSE_ITERATION_MAXITER = 1000
+
+
+def _report_inverse_iteration_cap(l, n, iters, resid):
+    """Host callback: print any state whose inverse iteration hit the cap."""
+    import numpy as _np
+
+    l, n, iters, resid = (_np.atleast_1d(_np.asarray(x)) for x in (l, n, iters, resid))
+    for li, ni, it, r in zip(l, n, iters, resid):
+        if it >= INVERSE_ITERATION_MAXITER:
+            print(
+                f"    WARNING: inverse iteration hit cap ({int(it)} iters) for l={int(li)}, "
+                f"n={int(ni)}; residual {float(r):.2e} (tol 1e-8). Last iterate kept.",
+                flush=True,
+            )
+
+
 def init_eigenmode_params_between(E_l, E_u, params_w, params_q, eps=1e-8):
     """
     See:
         10.1016/s0022-460x(03)00126-3
     """
+    return _init_eigenmode_params_between_counted(E_l, E_u, params_w, params_q, eps)[0]
+
+
+def _init_eigenmode_params_between_counted(E_l, E_u, params_w, params_q, eps=1e-8):
+    """As init_eigenmode_params_between, but also returns (iterations, final residual)."""
 
     def K(E):
         """
@@ -345,32 +367,44 @@ def init_eigenmode_params_between(E_l, E_u, params_w, params_q, eps=1e-8):
     du_ul = du_u - du_l
 
     E_m = 0.5 * (E_l + E_u)
-    K_m = _tridiagonal_solve_first_stage(*K(E_m))
+    # K(E_m) is nearly singular by construction and, for high-n states, indefinite.
+    # The unpivoted Thomas solve (_tridiagonal_solve_*) loses ~1e-5 accuracy there, so
+    # inverse iteration never reached eps for ~6% of states. Use jax's tridiagonal_solve
+    # instead (LAPACK partially pivoted LU on CPU, where the library is built).
+    dl_m, d_m, du_m = K(E_m)
 
-    def not_converged(vk_muk_vkm1):
-        vk, _, vkm1 = vk_muk_vkm1
-        return jnp.max(jnp.abs(jnp.abs(vk) - jnp.abs(vkm1))) > eps
+    def not_converged(state):
+        vk, _, vkm1, it = state
+        return (jnp.max(jnp.abs(jnp.abs(vk) - jnp.abs(vkm1))) > eps) & (
+            it < INVERSE_ITERATION_MAXITER
+        )
 
-    def inverse_iteration(vk_muk_vkm1):
-        vk, _, _ = vk_muk_vkm1
+    def inverse_iteration(state):
+        vk, _, _, it = state
         rhs = dl_ul * jnp.roll(vk, 1) + d_ul * vk + du_ul * jnp.roll(vk, -1)
-        vkp1 = _tridiagonal_solve_second_stage(*K_m, rhs[:, jnp.newaxis]).ravel()
+        # perturb_singular: tiny pivots are nudged by ~eps*max|U| instead of returning
+        # NaN when K(E_m) is numerically exactly singular (intended for inverse iteration).
+        vkp1 = jax.lax.linalg.tridiagonal_solve(
+            dl_m, d_m, du_m, rhs[:, jnp.newaxis], perturb_singular=True
+        ).ravel()
         mukp1 = 1.0 / jnp.max(jnp.abs(vkp1))
-        return mukp1 * vkp1, mukp1, vk
+        return mukp1 * vkp1, mukp1, vk, it + 1
 
     key = jax.random.PRNGKey(42)
     key, key2 = jax.random.split(key, 2)
 
     N = params_q.f_i.shape[0] - 1
-    tk, muk, _ = jax.lax.while_loop(
+    tk, muk, tkm1, iters = jax.lax.while_loop(
         not_converged,
         inverse_iteration,
         (
             jax.random.uniform(key, shape=(N,)),
             0.5,
             jax.random.uniform(key2, shape=(N,)),
+            0,
         ),
     )
+    resid = jnp.max(jnp.abs(jnp.abs(tk) - jnp.abs(tkm1)))
     # mu check + extrapolation
     E = jnp.where(jnp.abs(muk) < 1 / 2, E_m - muk * (E_u - E_l), E_m)
 
@@ -396,11 +430,15 @@ def init_eigenmode_params_between(E_l, E_u, params_w, params_q, eps=1e-8):
         * (B[-1] ** 2 * lk - A[-1])
     )
 
-    return eigenmode_params(
-        tk=jnp.pad(tk / jnp.sqrt(N), 1),
-        wk2=wk2,
-        x0=params_q.x0,
-        dx=params_q.dx,
+    return (
+        eigenmode_params(
+            tk=jnp.pad(tk / jnp.sqrt(N), 1),
+            wk2=wk2,
+            x0=params_q.x0,
+            dx=params_q.dx,
+        ),
+        iters,
+        resid,
     )
 
 
@@ -428,8 +466,13 @@ def init_radial_eigenmode_params(
     # params_w = init_piecewise_constant_w(r_min, rwkb, a, b, N)
     # E_l, E_u = bound_eigenvalue_k(k, Emax, params_w, params_q)
 
+    em_params, iters, resid = _init_eigenmode_params_between_counted(
+        E_l, E_u, params_w, params_q
+    )
+    jax.debug.callback(_report_inverse_iteration_cap, l, n, iters, resid)
+
     return radial_eigenmode_params(
-        eigenmode_params=init_eigenmode_params_between(E_l, E_u, params_w, params_q),
+        eigenmode_params=em_params,
         a=a,
         b=b,
         l=l,
@@ -447,7 +490,12 @@ def init_eigenstate_library(
     N,
     batch_size=16,
     potential=gravitational_potential,
+    l_cap=None,
 ):
+    """
+    l_cap: if given, only the modes with l < l_cap are built (the library is
+    sorted by l, so this is a leading slice of the full library).
+    """
     init_radial_eigenmodes = jax.jit(
         map_vmap(
             init_radial_eigenmode_params,
@@ -458,6 +506,8 @@ def init_eigenstate_library(
     )
     compute_all_nmax = jax.vmap(nmax, in_axes=(0, None, None, None, None, None, None))
     ll = lmax(potential_params, r_min, r_max, a, b, N, potential=potential)
+    if l_cap is not None:
+        ll = min(int(ll), int(l_cap))
     nn = compute_all_nmax(
         jnp.arange(ll), potential_params, r_min, r_max, a, b, N, potential=potential
     )

@@ -26,22 +26,23 @@ gal_name = "LeoII"
 r_min = 20  # pc
 
 #Minimum dt_override = 2
-dt_override = [2, 10, 20]
+dt_override = [5]
 #dt_override = 2
 
 ramp_time = 0
 
-L_out_frac = [0.1, 0.3, 0.5, 1]
+L_out_frac = [0.1]
 #L_out_frac = 0.125
 
-m22 = 10
-R0 = [0.1]  #Kpc
+combos = [[1, 5, None], [1, 20, 5], [1, 20, 3], [1, 20, 20]]
+#L, dt, rcut_kpc
 
-#m22_list = [5000]
-#R0 = 0.001
+m22 = 10
+R0 = 0.1  #Kpc
+
 
 # shortens the grid the density lives on and the Poisson integrals run over.
-r_cut_kpc = [None, 10]
+r_cut_kpc = None
 
 #r_cut_kpc = 1 #kpc
 
@@ -50,20 +51,16 @@ no_of_particles = 1000
 
 no_radius_bins = 1000
 
-# Things to loop over:
-# R0, dt_override, L_out_frac, r_cut_kpc
-
-from itertools import product
-
-# the four axes, named so the tuple unpacking below can't silently transpose
-axes = dict(R0=R0, dt_override=dt_override, L_out_frac=L_out_frac, r_cut_kpc=r_cut_kpc)
-combos = list(product(*axes.values()))          # 3 x 3 x 4 x 2 = 72 runs
-
-
 
 # Both False is a normal time-dependent, anisotropic run.
 frozen = False
 sph_sym = False
+
+# Seed for the random phases on the wave amplitudes a_nlm. 42 is the original
+# default; any other integer gives a new realisation of the halo (and gets a
+# phases<N>_ tag in the checkpoint directory so it doesn't resume a 42 run).
+amplitude_phases = 42
+
 
 # Modes per chunk in the Poisson solve's (l, m) loop. 
 l_band_size = 128
@@ -87,7 +84,8 @@ compute_dtype = jnp.complex64
 
 precomp_file = 'm22_10_rbins_1000'
 
-for R0, dt_override, L_out_frac, r_cut_kpc in combos:
+
+for L_out_frac, dt_override, r_cut_kpc in combos:
 #for m22 in m22_list:
 
     print(f'Completing sim with: m22 = {m22}, R0 = {R0}, dt = {dt_override}, L_out_frac = {L_out_frac}, r_cut = {r_cut_kpc}')
@@ -96,16 +94,18 @@ for R0, dt_override, L_out_frac, r_cut_kpc in combos:
                                 r_max_enclosing_frac = 0.99, no_radius_bins = no_radius_bins, dt_override = dt_override, ramp_time=ramp_time,
                                 r_chunk_size=r_chunk_size, l_band_size=l_band_size, compute_dtype=compute_dtype,
                                 use_multi_gpu=use_multi_gpu, L_out_frac=L_out_frac, chunk_batch_size=chunk_batch_size,
-                                frozen=frozen, sph_sym=sph_sym, r_cut_kpc=r_cut_kpc,
+                                frozen=frozen, sph_sym=sph_sym, amplitude_phases=amplitude_phases, r_cut_kpc=r_cut_kpc,
                                 particle_chunk_size=particle_chunk_size,
                                 particle_batch_size=particle_batch_size, precomp_file=precomp_file)
 
     # Keep frozen / sph_sym / truncated runs in their own checkpoint directory -
     # otherwise they resume from, and overwrite, a normal run's checkpoints.
     mode_tag = (('frozen_' if frozen else '') + ('sphsym_' if sph_sym else '')
-                + ('' if r_cut_kpc is None else f'rcut{r_cut_kpc:g}_'))
+                + ('' if r_cut_kpc is None else f'rcut{r_cut_kpc:g}_')
+                + ('' if amplitude_phases == 42 else f'phases{amplitude_phases}_'))
+
 
     sim.run_simulation(checkpoint_every=100,
-    checkpoint_dir=f'/gpfs/home/jd925/Adding_stellar_masses/Checkpoints/{gal_name}/m22_10_analysis/checkpoints_{mode_tag}m22_{m22}_r0_{R0}_Lout_{L_out_frac}_dt_{dt_override}')
+        checkpoint_dir=f'/gpfs/home/jd925/Adding_stellar_masses/Checkpoints/{gal_name}/m22_10_analysis/checkpoints_{mode_tag}m22_{m22}_r0_{R0}_Lout_{L_out_frac}_dt_{dt_override}')
 
 

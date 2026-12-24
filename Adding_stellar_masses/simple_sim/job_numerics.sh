@@ -32,9 +32,4 @@ export XLA_FLAGS="--xla_gpu_deterministic_ops=true"
 
 
 
-
-
-
-
-
 python -u $WORKDIR/Running_sims_numerics.py 2>&1 | tee $WORKDIR/logs/live_m22_10_anal_output.log

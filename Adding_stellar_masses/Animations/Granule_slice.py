@@ -78,6 +78,11 @@ class Granule_Slice:
         self._load_wavefunction_data(si)
         si.Truncate_radial_grid()
 
+        # Rho_lm_Builder draws the k-mode phases over the full library (see
+        # Rho_lm_Builder._draw_amplitudes), so it needs the unpruned l list to
+        # reproduce the run's realisation.
+        si.l_full = np.asarray(si.l).copy()
+
         si.Truncating_L()
         if run_n_devices > 1 and si.L_max_out % run_n_devices != 0:
             si.L_max_out = (si.L_max_out // run_n_devices) * run_n_devices

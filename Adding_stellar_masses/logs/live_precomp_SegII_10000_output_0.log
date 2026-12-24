@@ -1,0 +1,19 @@
+[CudaDevice(id=0)]
+[CudaDevice(id=0)]
+[gravsphere2] GS2_OBJECT = Seg2 -> from initialise_Seg2 import *
+[initialise_Seg2] N = 25 tracers from Seg2_Rproj_vlos_vloserr.txt, individual = True, output -> Output/Segue2/
+/gpfs/home/jd925/GravSphere2/Output/Segue2_new_priors/
+Precomputing for m22=10000, R_bin=1000, draw=0...
+cNFWtides_params: [1.35665670e+07 6.50279266e+00 5.96201501e-01 4.20842346e-01
+ 1.48595086e+00 4.00149796e+00]
+Initializing density parameters...
+Initializing potential parameters...
+Initializing eigenstate library...
+  Full library has L = 3093 (l = 0..3092); building only l < 618 (L_out_frac_cap = 0.1)
+  eigenstate_lib.J=1596925, J % 1 devices = 0
+Initializing wavefunction parameters...
+    LBFGS iter 1000: error=4.498e-06 (tol 1.0e-07), 41s
+    LBFGS iter 2000: error=3.682e-06 (tol 1.0e-07), 78s
+    LBFGS iter 3000: error=1.334e-06 (tol 1.0e-07), 115s
+    LBFGS iter 4000: error=1.967e-06 (tol 1.0e-07), 153s
+    LBFGS converged at iter 4405, error=9.387e-08, 168s.

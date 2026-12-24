@@ -15,7 +15,7 @@ import Particles as Part
 class SimInit:
 
     def __init__(self, m22, r_half, r_min, r_max_enclosing_frac, no_radius_bins, gal_name, r_cut_kpc=None,
-                 precomp_file=None):
+                 precomp_file=None, star_seed=42):
 
         self.m22 = m22
         self.r_half = r_half
@@ -28,7 +28,22 @@ class SimInit:
         # grid. See Truncate_radial_grid for why this is cheap and safe.
         self.r_cut_kpc = r_cut_kpc
 
+        # Self-gravitating stars. False (the default) keeps the stars as
+        # massless tracers of the halo, exactly as before. Master_sim
+        # overwrites both from its own arguments. M_stars is the TOTAL stellar
+        # mass in Msun; each of the N stars gets M_stars / N.
+        self.massive_stars = False
+        self.M_stars = None
+        self.star_mass = 0.0
+        self.softening = 0.0
+
         self.gal_name = gal_name
+
+        # Seed for the random draws of the stars' initial positions and
+        # velocities. The ICs use star_seed, star_seed + 1, ... so seeds for
+        # independent runs should not be consecutive. 42 is what every run used
+        # before this was configurable.
+        self.star_seed = int(star_seed)
 
         # Cache suffix of a GravSphere-posterior halo written by
         # Generating_m22_functions_SegII_grav.py, e.g.
@@ -56,6 +71,10 @@ class SimInit:
     @staticmethod
     def _cache_valid(data, expected):
         for k, v in expected.items():
+            # Fixed-box caches (e.g. NFW_to_cNFW) set rmax from r_box_over_R200
+            # rather than an enclosed-mass fraction, so there is nothing to match.
+            if k == 'r_max_enclosing_frac' and 'r_box_over_R200' in data.files:
+                continue
             if k not in data.files:
                 return False
             cached = data[k].item() if data[k].shape == () else data[k]
@@ -82,6 +101,16 @@ class SimInit:
         self.rmax = data['rmax'].item()
         self.l = data['l']
         self.aj_2 = data['aj_2']
+
+        # Files built with an l cap only hold l < l_cap, but L_out_frac is defined
+        # against the FULL library's L, which those files store separately.
+        if 'L_full' in data.files:
+            self.L_full = int(data['L_full'])
+            self.l_cap = int(data['l_cap'])
+        else:
+            self.L_full = int(np.max(self.l)) + 1
+            self.l_cap = self.L_full
+
         self.total_mass = data['total_mass'].item()
         R_j_r = data['R_j_r']
 
@@ -234,8 +263,10 @@ class SimInit:
     def Truncating_L(self):
 
         print('l max from jaxsp:', max(self.l))
-        L = int(max(self.l) + 1)
+        L = int(self.L_full)
         self.L = L
+        if self.l_cap < L:
+            print(f"Precomputed library is l-capped: holds l < {self.l_cap} of the full L = {L}.")
 
         L_max_out_full = 2 * L - 1
 
@@ -245,6 +276,12 @@ class SimInit:
                   f"L_max_out = {L_max_out} (natural 2L-1 = {L_max_out_full}, floor L = {L})")
         else:
             L_max_out = L_max_out_full
+
+        if L_max_out > self.l_cap:
+            raise ValueError(
+                f"L_out_frac={self.L_out_frac} needs modes up to l < {L_max_out}, but the "
+                f"precomputed library was capped at l < {self.l_cap}. Use a smaller "
+                f"L_out_frac or regenerate the file with a larger L_out_frac_cap.")
 
 
 
@@ -338,12 +375,12 @@ class SimInit:
         self.particles = []
 
 
-        r_orbit = jax.random.uniform(jax.random.PRNGKey(42), shape=(self.no_of_particles,), minval=self.r_orbit_min, maxval=self.r_orbit_max)
+        r_orbit = jax.random.uniform(jax.random.PRNGKey(self.star_seed), shape=(self.no_of_particles,), minval=self.r_orbit_min, maxval=self.r_orbit_max)
 
 
-        X1 = jax.random.normal(jax.random.PRNGKey(43), shape=(self.no_of_particles,), dtype=jnp.float64)
-        X2 = jax.random.normal(jax.random.PRNGKey(44), shape=(self.no_of_particles,), dtype=jnp.float64)
-        X3 = jax.random.normal(jax.random.PRNGKey(45), shape=(self.no_of_particles,), dtype=jnp.float64)
+        X1 = jax.random.normal(jax.random.PRNGKey(self.star_seed + 1), shape=(self.no_of_particles,), dtype=jnp.float64)
+        X2 = jax.random.normal(jax.random.PRNGKey(self.star_seed + 2), shape=(self.no_of_particles,), dtype=jnp.float64)
+        X3 = jax.random.normal(jax.random.PRNGKey(self.star_seed + 3), shape=(self.no_of_particles,), dtype=jnp.float64)
 
         mag = jnp.sqrt(X1**2 + X2**2 + X3**2)
 
@@ -365,7 +402,7 @@ class SimInit:
 
         b_i_unit = jnp.cross(t_i_unit, r_i_unit)
 
-        rand_theta = jax.random.uniform(jax.random.PRNGKey(46), shape=(self.no_of_particles,), minval=0.0, maxval=2 * jnp.pi,)
+        rand_theta = jax.random.uniform(jax.random.PRNGKey(self.star_seed + 4), shape=(self.no_of_particles,), minval=0.0, maxval=2 * jnp.pi,)
 
         v_i_unit = t_i_unit * jnp.sin(rand_theta)[:, None] + b_i_unit * jnp.cos(rand_theta)[:, None]
 
@@ -393,8 +430,10 @@ class SimInit:
             particle = Part.Simulation_Particle(i, init_pos[i], init_vel[i], self.u)
             self.particles.append(particle)
 
+            # 0.0 unless massive_stars, in which case rebound's own N-body
+            # gravity adds the star-star forces on top of additional_forces.
             self.sim.add(
-                m=0.0,
+                m=float(self.star_mass),
                 x=float(init_pos[i, 0]), y=float(init_pos[i, 1]), z=float(init_pos[i, 2]),
                 vx=float(init_vel[i, 0]), vy=float(init_vel[i, 1]), vz=float(init_vel[i, 2])
             )
@@ -409,7 +448,7 @@ class SimInit:
 
         self.particles = []
 
-        key1 = jax.random.PRNGKey(42)
+        key1 = jax.random.PRNGKey(self.star_seed)
 
         # Positions
 
@@ -457,7 +496,7 @@ class SimInit:
         i = 0
         v = jnp.ones(self.no_of_particles)
 
-        key3 = jax.random.PRNGKey(44 + i)
+        key3 = jax.random.PRNGKey(self.star_seed + 2 + i)
 
         X = jax.random.uniform(key3, shape=(2,self.no_of_particles), minval=0.0, maxval=1.0)
 
@@ -531,7 +570,7 @@ class SimInit:
 
         def sample_plummer_positions(a_plummer):
 
-            key1 = jax.random.PRNGKey(42)
+            key1 = jax.random.PRNGKey(self.star_seed)
 
             # Positions
 
@@ -567,7 +606,12 @@ class SimInit:
             # Rho_lm_Builder.initial_rho_monopole.
             self.Rho_lm_builder.initialise()
 
-            rho_mono = self.Rho_lm_builder.initial_rho_monopole()
+            # The step-0 monopole of the FULL mode library, built in
+            # Run_initialisation before pruning (see
+            # Rho_lm_Builder.full_library_initial_monopole), not
+            # initial_rho_monopole(), which uses the pruned library at
+            # L_max_out and so would make the ICs depend on L_out_frac.
+            rho_mono = self.rho_mono_IC
 
             # # Cumulative enclosed mass M_enc(r) on the radial grid; interpolated
             # # per particle below. SSF.Enclosed_mass applies the 4π r² factor.
@@ -627,6 +671,17 @@ class SimInit:
             psi_r = jnp.concatenate([psi_in + self.G * M_tot / self.r[-1],
                                      self.G * M_tot / r_tail])
             # --------------------------------------------------------------------
+
+            # Self-gravitating stars: the stars move in halo + their own
+            # Plummer potential, so the DF has to be inverted in that total
+            # potential or the ICs start out of equilibrium. The Plummer terms
+            # are analytic on r_tab, so the Keplerian tail above needs nothing
+            # extra. rho_star (drho_dr below) is the same tracer density either
+            # way - only psi, M and the background density change.
+            if self.massive_stars:
+                M_tab = M_tab + self.Plummer_M_enc(r_tab, M_plummer, a_plummer)
+                rho_bg = rho_bg + self.Plummer_rho(r_tab, M_plummer, a_plummer)
+                psi_r = psi_r + self.Plummer_psi(r_tab, M_plummer, a_plummer)
 
             dpsi_dr = - self.G * M_tab / r_tab**2
 
@@ -699,6 +754,9 @@ class SimInit:
             # instead. Only the far tail, eps < 1e-2 psi_max, is treated as noise.
             core_negative = (f_eps < 0) & (epsilons > 1e-2 * epsilons[-1])
 
+                        # Kept for notebook diagnostics; set before the check can raise.
+            #self.f1_diag = dict(epsilons=epsilons, f_eps=f_eps, r_tab=r_tab, psi_r=psi_r)
+
             if bool(jnp.any(core_negative)):
                 worst = float(jnp.max(epsilons[core_negative]) / epsilons[-1])
                 raise ValueError(
@@ -714,6 +772,7 @@ class SimInit:
 
             # Far-tail noise only, by the check above.
             f_eps = jnp.clip(f_eps, 0.0, None)
+
 
             return r_tab, psi_r, epsilons, f_eps
 
@@ -749,7 +808,7 @@ class SimInit:
 
             cdf = cdf / cdf[:, -1:]
 
-            key2 = jax.random.PRNGKey(43)
+            key2 = jax.random.PRNGKey(self.star_seed + 1)
 
             X = jax.random.uniform(key2, shape=(3, self.no_of_particles), minval=0.0, maxval=1.0)
 
@@ -795,6 +854,70 @@ class SimInit:
         return init_pos, init_vel
 
 
+    # --- Self-gravitating stars (massive_stars=True only) -------------------
+
+    @staticmethod
+    def Plummer_M_enc(r, M, a):
+        return M * r**3 / (r**2 + a**2)**1.5
+
+    @staticmethod
+    def Plummer_rho(r, M, a):
+        return 3 * M / (4 * jnp.pi * a**3) * (1 + r**2 / a**2)**(-2.5)
+
+    def Plummer_psi(self, r, M, a):
+        # Relative potential (psi = -Phi), same sign convention as build_f1.
+        return self.G * M / jnp.sqrt(r**2 + a**2)
+
+    def Configure_self_gravity(self):
+        """
+        Switch on rebound's N-body gravity between the stars. Called after
+        Add_particles_to_sim has given them mass M_stars / N.
+
+        - sim.G: rebound defaults to G = 1, which is NOT G in these code
+          units. Harmless while every mass was 0; wrong the moment they aren't.
+        - sim.softening: the mean interparticle spacing, taken inside the
+          Plummer half-mass radius r_h = a / sqrt(2^(2/3) - 1), where half the
+          N stars live: eps = (4/3 pi r_h^3 / (N/2))^(1/3). rebound applies it
+          as Plummer softening, 1 / sqrt(r^2 + eps^2).
+        """
+        N = self.no_of_particles
+        r_h = self.a_plummer / np.sqrt(2**(2/3) - 1)
+        self.softening = float((4/3 * np.pi * r_h**3 / (N / 2))**(1/3))
+
+        self.sim.G = float(self.G)
+        self.sim.softening = self.softening
+        # Default, but explicit: direct O(N^2) summation, every particle active.
+        self.sim.gravity = "basic"
+
+        print(f"Self-gravitating stars: M_stars = {self.M_plummer * self.u.to_Msun:.4g} Msun, "
+              f"N = {N}, m_star = {self.star_mass * self.u.to_Msun:.4g} Msun, "
+              f"softening = {self.softening * self.u.to_Kpc * 1e3:.4g} pc "
+              f"(mean interparticle spacing inside r_h = {r_h * self.u.to_Kpc * 1e3:.4g} pc)")
+
+    def Self_potential_at_particles(self, positions_xyz, chunk=512):
+        """
+        Softened star-star potential per unit mass at every star,
+        Phi_i = -G sum_{j != i} m / sqrt(|r_i - r_j|^2 + eps^2), the same
+        kernel rebound integrates with. Returns zeros for massless runs.
+        Total self-gravity energy is 0.5 * m * sum_i Phi_i (each pair once).
+        """
+        pos = np.asarray(positions_xyz, dtype=float)
+        N = pos.shape[0]
+        if not self.massive_stars:
+            return np.zeros(N)
+
+        eps2 = self.softening**2
+        phi = np.empty(N)
+        # Row chunks so N = several thousand doesn't build an N x N x 3 array.
+        for s in range(0, N, chunk):
+            d = pos[s:s + chunk, None, :] - pos[None, :, :]
+            inv = 1.0 / np.sqrt(np.sum(d * d, axis=-1) + eps2)
+            # Remove the self term: with softening it is 1/eps, not infinite.
+            idx = np.arange(s, min(s + chunk, N))
+            inv[idx - s, idx] = 0.0
+            phi[s:s + chunk] = -self.G * self.star_mass * inv.sum(axis=1)
+        return phi
+
     def set_dt(self):
 
         # dt set by either t_cross, t_beat or particle orbits 
@@ -818,17 +941,40 @@ class SimInit:
         max_dE = jnp.max(energies) - jnp.min(energies)
         t_beat = 2 * jnp.pi / max_dE
 
-        t_orb = 2 * jnp.pi * self.r_orbits / init_vels
+        # Circular-orbit period at each star's initial radius, from the enclosed
+        # mass. Unlike 2*pi*r/v this doesn't depend on the star's instantaneous
+        # speed, and it tends to a constant in a core as r -> 0.
+        rho_mono = self.rho_mono_IC
+        r_stars = self.r_orbits
 
-        t_orb_min = jnp.min(t_orb) / 2
+        # Enclosed_mass starts at self.r[0], so add the mass inside it, taking
+        # the density there as uniform.
+        r_inner_edge = self.r[0]
+        rho_core = rho_mono[0]
+        M_core = 4/3 * jnp.pi * rho_core * r_inner_edge**3
+        M_enc_arr = MF.Enclosed_mass(self.r, rho_mono) + M_core
 
-        print(f"Minimum orbital period resolution: {t_orb_min * self.u.to_Myr:.3f} Myr")
+        M_enc_at_r = jnp.interp(r_stars, self.r, M_enc_arr)
+        M_enc_at_r = jnp.where(r_stars < r_inner_edge,
+                               4/3 * jnp.pi * rho_core * r_stars**3,
+                               M_enc_at_r)
+
+        # The stars' own mass shortens their orbits when they self-gravitate.
+        if self.massive_stars:
+            M_enc_at_r = M_enc_at_r + self.Plummer_M_enc(r_stars, self.M_plummer, self.a_plummer)
+
+        t_dyn = 2 * jnp.pi * jnp.sqrt(r_stars**3 / (self.G * M_enc_at_r))
+
+        t_orb_lim = jnp.min(t_dyn) / 10
+
+        print(f"t_dyn min / median / max: {jnp.min(t_dyn) * self.u.to_Myr:.3f} / "
+              f"{jnp.median(t_dyn) * self.u.to_Myr:.3f} / {jnp.max(t_dyn) * self.u.to_Myr:.3f} Myr")
+        print(f"Orbital limit (min t_dyn / 10): {t_orb_lim * self.u.to_Myr:.3f} Myr")
         print(f"lambda_dB crossing time: {t_cross * self.u.to_Myr:.3f} Myr")
         print(f"Fastest beat period T_c: {t_beat * self.u.to_Myr:.3f} Myr")
 
-        #new_dt = jnp.minimum(jnp.minimum(t_cross, t_orb_min), t_beat) / self.dt_override
-
-        new_dt = jnp.minimum(t_cross, t_beat) / self.dt_override
+        new_dt = jnp.minimum(jnp.minimum(t_cross, t_orb_lim), t_beat) / self.dt_override
+        #new_dt = jnp.minimum(t_cross, t_beat) / self.dt_override
 
         self.sim.dt = float(new_dt)
 
@@ -855,9 +1001,19 @@ class SimInit:
 
         self.R_j_r, self.radial_eigenmode_params = self.Load_files()
 
+        # The unpruned l list. Rho_lm_Builder draws the k-mode phases over
+        # this full set, so they don't depend on L_out_frac.
+        self.l_full = np.asarray(self.l).copy()
+
         # Truncating_L reads the *original* l max to set L_max_out, so it has
         # to run before the radial modes are pruned against that cut.
         self.Truncating_L()
+
+        # The stars' ICs must not depend on L_out_frac, so the density they
+        # are inverted in comes from the full library, built here while every
+        # mode is still loaded. Teodori_ICs reads it; the simulation itself
+        # (forces, dt's beat period, the ramp background) uses the pruned set.
+        self.rho_mono_IC = self.Rho_lm_builder.full_library_initial_monopole()
 
         # Has to run before lm_pairs is built, so the (l, m) table only covers
         # the l values that actually survive the cut.
@@ -871,12 +1027,30 @@ class SimInit:
 
         #init_pos, init_vel = self.Particle_ICs_Massless()
 
-        M_plummer = 1e6 * self.u.from_Msun
-        a_plummer = self.r_half * 0.7 * self.u.from_Kpc
+        # Massless runs keep the original 1e6 Msun tracer normalisation, so
+        # they are bit-for-bit what they were before massive_stars existed.
+        # (For a massless tracer it only scales rho_star, not the sampled
+        # velocities.) Massive runs take the total stellar mass from M_stars.
+        if self.massive_stars:
+            if self.M_stars is None:
+                raise ValueError("massive_stars=True needs M_stars (total stellar mass in Msun).")
+            M_plummer = float(self.M_stars) * self.u.from_Msun
+        else:
+            M_plummer = 1e6 * self.u.from_Msun
+        a_plummer = self.r_half * self.u.from_Kpc * 0.7
+
+        self.M_plummer = M_plummer
+        self.a_plummer = a_plummer
 
         init_pos, init_vel = self.Teodori_ICs(M_plummer, a_plummer)
 
+        # Must be set before Add_particles_to_sim, which hands it to rebound.
+        self.star_mass = M_plummer / self.no_of_particles if self.massive_stars else 0.0
+
         self.Add_particles_to_sim(init_pos, init_vel)
+
+        if self.massive_stars:
+            self.Configure_self_gravity()
 
         self.set_dt()
 

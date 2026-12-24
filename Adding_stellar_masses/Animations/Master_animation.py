@@ -38,8 +38,13 @@ RUN = dict(
     frozen=False,
     sph_sym=False,
 
-    checkpoint_dir="/gpfs/home/jd925/Adding_stellar_masses/Checkpoints/SegII/Varying_profiles/checkpoints_m22_1000_r0_0.001_Lout_0.5_dt_2_246465_c200_3.93152",
-    precomp_file='Gravsphere/m22_1000_rbins_1000_M200_246465_c200_3.93152',  # suffix of precomputed_wf/<gal_name>/ files
+    checkpoint_dir="/gpfs/home/jd925/Adding_stellar_masses/Checkpoints/SegII/checkpoints_m22_1000_r0_0.001_Lout_0.5_dt_2",
+    precomp_file='m22_1000_rbins_1000',  # suffix of precomputed_wf/<gal_name>/ files
+
+    # Render-only option (does not affect the compute pass or frames_*.npz).
+    # True: rho(r) in the top-left panel is measured about the wandering
+    # density peak (the red dot) instead of r = 0. See Animator.render.
+    centered=True,
 )
 
 if RUN['gal_name'] == "SegII":
@@ -83,7 +88,7 @@ class Animator:
         self.frames = frames
         self.render_opts = render
         self.frames_path = os.path.join(out_dir, f"frames_{run_tag(run)}.npz")
-        self.movie_stem = os.path.join(out_dir, f"anim_{run_tag(run)}")
+        self.movie_stem = os.path.join(out_dir, f"anim_{run_tag(run)}" + ("_centered" if run.get('centered') else ""))
 
     # ------------------------------------------------------------------
     # Pass 1: compute every frame's data
@@ -150,6 +155,7 @@ class Animator:
         import matplotlib.pyplot as plt
         from matplotlib import animation
         from matplotlib.colors import LogNorm
+        from matplotlib.patches import Circle
 
         F = dict(np.load(self.frames_path))
         opts = self.render_opts
@@ -255,6 +261,50 @@ class Animator:
         slab = FRAMES['slab_frac'] * r_view
         in_slab = np.abs(pos[:, 0, 2]) < slab
         slab_scat = ax_gran.scatter(pos[in_slab, 0, 0] * kpc_to_pc, pos[in_slab, 0, 1] * kpc_to_pc, s=2, c="#4cc9f0", alpha=0.8, lw=0)
+        # densest point of the slice each frame, to track the soliton wandering
+        peak = rho_eq.reshape(n_frames, -1).argmax(axis=1)
+        peak_x, peak_y = X.ravel()[peak] * kpc_to_pc, Y.ravel()[peak] * kpc_to_pc
+        print("Slice density peak offset from centre [pc]: "
+              f"median {np.median(np.hypot(peak_x, peak_y)):.3g}, max {np.hypot(peak_x, peak_y).max():.3g}", flush=True)
+        peak_dot, = ax_gran.plot([peak_x[0]], [peak_y[0]], "o", color="red", ms=4, mec="white", mew=0.5, label=r"max $\rho$")
+        # running mean distance of the peak from r = 0 so far, drawn as a circle
+        peak_r = np.hypot(peak_x, peak_y)
+        peak_rmean = np.cumsum(peak_r) / np.arange(1, peak_r.size + 1)  # running mean up to frame i
+        peak_rmax = np.maximum.accumulate(peak_r)  # still needed for the centred-profile extent
+        excursion = Circle((0, 0), peak_rmean[0], fill=False, ec="white", ls=":", lw=1.2, label="mean RW radius = {}".format(f"{peak_rmean[0]:.3g} pc"))
+        ax_gran.add_patch(excursion)
+        ax_gran.legend(fontsize=7, frameon=False, loc="upper right")
+
+        # ---- optionally re-centre rho(r) on the density peak ----
+        # The stored rho(r) is the 3D shell average about the origin. Re-doing
+        # that about an offset point would mean re-evaluating psi on 3D shells,
+        # so instead the centred profile is the ring average, in the z = 0
+        # slice, about the slice's peak: bilinear interpolation of the polar
+        # grid onto rings of radius r' around (peak_x, peak_y). It only reaches
+        # out to where every frame's ring still lies inside the slice.
+        if self.run.get('centered'):
+            from scipy.ndimage import map_coordinates
+            r_slice_pc = r_slice * kpc_to_pc
+            r_c_max = r_slice_pc[-1] - peak_rmax[-1]
+            if r_c_max <= r_slice_pc[0]:
+                raise ValueError("Peak wanders past the slice edge; increase slice_r_view_kpc to centre the profile.")
+            r_c = np.logspace(np.log10(r_slice_pc[0]), np.log10(r_c_max), 200)
+            ang = np.linspace(0, 2 * np.pi, 128, endpoint=False)
+            dphi = phi[1] - phi[0]
+            rho_c = np.empty((n_frames, r_c.shape[0]))
+            for i in range(n_frames):
+                px = peak_x[i] + r_c[:, None] * np.cos(ang)[None, :]
+                py = peak_y[i] + r_c[:, None] * np.sin(ang)[None, :]
+                ir = np.interp(np.hypot(px, py), r_slice_pc, np.arange(r_slice_pc.shape[0]))
+                ip = np.mod(np.arctan2(py, px), 2 * np.pi) / dphi
+                rho_c[i] = map_coordinates(rho_eq[i], [ir, ip], order=1, mode="nearest").mean(axis=1)
+            rho_line.set_data(r_c, rho_c[0])
+            ax_rho.set_ylim(np.nanmin(rho_c[rho_c > 0]) * 0.5, np.nanmax(rho_c) * 2)
+            ax_rho.set_xlabel(r"$r'$ from density peak [pc]")
+            ax_rho.set_title("Dark matter density (peak-centred, z = 0 ring avg.)", fontsize=10)
+            rho_frames = rho_c
+        else:
+            rho_frames = F['rho_r'] / kpc_to_pc**3
         ax_gran.set_xlim(-slice_view * kpc_to_pc, slice_view * kpc_to_pc)
         ax_gran.set_ylim(-slice_view * kpc_to_pc, slice_view * kpc_to_pc)
         ax_gran.set_aspect("equal")
@@ -288,20 +338,22 @@ class Animator:
             scat._offsets3d = (x * kpc_to_pc, y * kpc_to_pc, z * kpc_to_pc)
             ax_3d.view_init(elev=20, azim=-60 + opts['spin_degrees'] * i / max(n_frames - 1, 1))
 
-            rho_line.set_ydata(F['rho_r'][i] / (kpc_to_pc ** 3))
+            rho_line.set_ydata(rho_frames[i])
             rh_marker_rho.set_xdata([R_proj[step] * kpc_to_pc] * 2)
             beta_line.set_ydata(F['beta'][i])
 
             mesh.set_array(rho_eq[i])
             in_slab = np.abs(z) < slab
             slab_scat.set_offsets(np.column_stack([x[in_slab] * kpc_to_pc, y[in_slab] * kpc_to_pc]))
+            peak_dot.set_data([peak_x[i]], [peak_y[i]])
+            excursion.set_radius(peak_rmean[i])
 
             rh_line.set_data(t_all[:step + 1], R_proj[:step + 1] * kpc_to_pc)
             r3_line.set_data(t_all[:step + 1], r_3d[:step + 1] * kpc_to_pc)
             rh_dot.set_data([t_all[step]], [R_proj[step] * kpc_to_pc])
 
             time_text.set_text(f"t = {t_all[step]:.3f} Gyr")
-            return scat, rho_line, beta_line, mesh, slab_scat, rh_line, r3_line, rh_dot, time_text
+            return scat, rho_line, beta_line, mesh, slab_scat, peak_dot, excursion, rh_line, r3_line, rh_dot, time_text
 
         anim = animation.FuncAnimation(fig, update, frames=n_frames, blit=False)
 

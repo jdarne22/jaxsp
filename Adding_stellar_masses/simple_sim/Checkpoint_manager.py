@@ -136,6 +136,7 @@ class Checkpoint_manager:
             'velocities_arr': p.velocities_arr.copy(),
             'kinetic_energy': list(p.kinetic_energy),
             'potential_energy': list(p.potential_energy),
+            'self_potential_energy': list(p.self_potential_energy),
             'ang_mom': list(p.ang_mom),
             'stellar_v_disp': list(p.stellar_v_disp),
             'average_r': list(p.average_r),
@@ -166,6 +167,8 @@ class Checkpoint_manager:
         particle.velocities_arr = state['velocities_arr']
         particle.kinetic_energy = state['kinetic_energy']
         particle.potential_energy = state['potential_energy']
+        # .get() so checkpoints from before massive_stars existed still load.
+        particle.self_potential_energy = list(state.get('self_potential_energy', []))
         particle.ang_mom = state['ang_mom']
         particle.stellar_v_disp = state['stellar_v_disp']
         particle.average_r = state['average_r']

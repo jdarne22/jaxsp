@@ -28,32 +28,42 @@ os.environ['GS2_OBJECT'] = 'Seg2'
 import sys
 
 sys.path.append('/gpfs/home/jd925/GravSphere2')
-sys.path.append('/gpfs/home/jd925/GravSphere2/')
 from gravsphere2 import *
 from dynesty import DynamicNestedSampler
+from time import perf_counter  # after the star import so it can't be shadowed
 
 
 
 sm = ShardingManager(use_multi_gpu=True)
 
-m22_list = [1000]
+m22_list = [10000]
 R_bins = [1000]
 
+# Box radius: r_box = min(R_BOX_OVER_R200 * R200, radius enclosing R_MAX_ENCLOSING_FRAC of the
+# total mass). Eigenmodes satisfy R(r_box) = 0 and the fit runs over [r_min, r_box].
+R_BOX_OVER_R200 = 1.0
+R_MAX_ENCLOSING_FRAC = 0.99
 
+
+# Only build the modes the sim will keep. The sim keeps l < round(L_out_frac * (2L - 1)),
+# with L = l_max + 1 of the FULL library, so with L_out_frac = 0.1 that is ~20% of the l
+# values. Set to None to build the full library. The resulting file must be run with
+# L_out_frac <= L_out_frac_cap (a larger value cannot be recovered from it).
+L_out_frac_cap = 0.1
 
 ## Getting Gravsphere posterior draws 
 
 
 #open sampling chain, in this case we open one that should have been already run (Fornax sim for 100 tracers + PMs)
 
-diro = '/gpfs/home/jd925/GravSphere2/Output/Segue2/'
+diro = '/gpfs/home/jd925/GravSphere2/Output/Segue2_new_priors/'
 print(diro)
 resu = DynamicNestedSampler.restore(str(diro + 'Sampler Chains/seg2_chk')).results
 
 s1flat = resu.samples_equal(rstate=np.random.default_rng(1))      # equal-weight posterior samples, shape (Nsamp, ndims)
 
-ndraws = 1
-rng_p = np.random.default_rng(3)
+ndraws = 2
+rng_p = np.random.default_rng(5)
 
 iM = 2*n_betpars + nu_components
 
@@ -67,7 +77,6 @@ for j in range(ndraws):
     Mppars = theta[iM:iM+6]  # coreNFWtides
     Mppars[2], Mppars[3] = Mppars[3], Mppars[2]  
     density_pars_gravsph[j, :] = Mppars # shape (ndraws, 6)
-
 
 # One draw per process (PBS array job) so host memory is fully released between draws
 if 'PBS_ARRAY_INDEX' in os.environ:
@@ -86,9 +95,10 @@ for m22 in m22_list:
             u = jsp.set_schroedinger_units(m22)
 
             r_min = 0.05
-            r_max_enclosing_frac = 0.99
 
             cNFWtides_params = density_pars_gravsph[draw, :]
+
+            cNFWtides_params
 
             multiplier = [u.from_Msun, 1.0, 1.0, u.from_Kpc, u.from_Kpc, 1.0]
 
@@ -99,14 +109,17 @@ for m22 in m22_list:
 
             cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "precomputed_wf", "SegII", 'Gravsphere')
             os.makedirs(cache_dir, exist_ok=True)
-            cache_suffix = f"m22_{float(m22):.6g}_rbins_{int(R_bin)}_M200_{float(cNFWtides_params[0]):.6g}_c200_{float(cNFWtides_params[1]):.6g}"
+            cache_suffix = f"m22_{float(m22):.6g}_rbins_{int(R_bin)}_M200_{float(cNFWtides_params[0]):.6g}_c200_{float(cNFWtides_params[1]):.6g}_rbox_{R_BOX_OVER_R200:.3g}R200"
+            if L_out_frac_cap is not None:
+                cache_suffix += f"_Lcap_{L_out_frac_cap:g}"
             r_j_r_fname = os.path.join(cache_dir, f"precomputed_R_j_r_{cache_suffix}.npz")
             pkl_fname   = os.path.join(cache_dir, f"precomputed_objs_{cache_suffix}.pkl")
 
             cache_params = {
                 'm22': float(m22),
                 'r_min': float(r_min),
-                'r_max_enclosing_frac': float(r_max_enclosing_frac),
+                'r_box_over_R200': float(R_BOX_OVER_R200),
+                'r_max_enclosing_frac': float(R_MAX_ENCLOSING_FRAC),
                 'no_radius_bins': int(R_bin),
                 'M200': float(cNFWtides_params[0]),
                 'c200': float(cNFWtides_params[1]),
@@ -115,6 +128,8 @@ for m22 in m22_list:
                 'r_t': float(cNFWtides_params[4]),
                 'gamma': float(cNFWtides_params[5]),
             }
+            if L_out_frac_cap is not None:
+                cache_params['L_out_frac_cap'] = float(L_out_frac_cap)
 
             def _cache_valid(data, expected):
                 for k, v in expected.items():
@@ -148,7 +163,17 @@ for m22 in m22_list:
 
                 N = 512
                 rmin = 0.01 * u.from_pc
-                rmax = jsp.enclosing_radius(r_max_enclosing_frac, density_params)
+                # R200 = rs * c200 for this draw (code units)
+                r_R200 = R_BOX_OVER_R200 * float(density_params.rs * density_params.c)
+                r_enc = float(jsp.enclosing_radius(R_MAX_ENCLOSING_FRAC, density_params))
+                rmax = min(r_R200, r_enc)
+                print(f"  {R_BOX_OVER_R200:g} R200 = {r_R200 * u.to_Kpc * 1e3:.4g} pc, "
+                      f"r_enc({R_MAX_ENCLOSING_FRAC:g}) = {r_enc * u.to_Kpc * 1e3:.4g} pc; "
+                      f"box set by {'R200' if r_R200 <= r_enc else 'enclosed mass'}")
+                M_box = float(jsp.enclosed_mass(rmax, density_params))
+                M_tot = float(jsp.total_mass(density_params))
+                print(f"  r_box = {rmax * u.to_Kpc * 1e3:.4g} pc, M(<r_box) = {M_box * u.to_Msun:.4g} Msun, "
+                      f"total mass = {M_tot * u.to_Msun:.4g} Msun (enclosed fraction {M_box / M_tot:.4f})")
 
 
                 print("Initializing potential parameters...")
@@ -166,7 +191,16 @@ for m22 in m22_list:
                 print("Initializing eigenstate library...")
                 cpu = jax.devices('cpu')[0]
                 with jax.default_device(cpu):
-                    eigenstate_lib = jsp.init_eigenstate_library(potential_params, rmin, rmax, a, b, N)
+                    # lmax only counts bound states per l (cheap); the expensive part is
+                    # building the modes, which l_cap restricts.
+                    L_full = int(jsp.lmax(potential_params, rmin, rmax, a, b, N))
+                    if L_out_frac_cap is not None:
+                        l_cap = int(round(L_out_frac_cap * (2 * L_full - 1)))
+                        print(f"  Full library has L = {L_full} (l = 0..{L_full - 1}); "
+                              f"building only l < {l_cap} (L_out_frac_cap = {L_out_frac_cap})")
+                    else:
+                        l_cap = L_full
+                    eigenstate_lib = jsp.init_eigenstate_library(potential_params, rmin, rmax, a, b, N, l_cap=l_cap)
                 print(f"  eigenstate_lib.J={eigenstate_lib.J}, J % {len(jax.devices())} devices = {eigenstate_lib.J % len(jax.devices())}")
 
                 rmin = r_min * u.from_pc
@@ -181,9 +215,18 @@ for m22 in m22_list:
                 Nj = eigenstate_lib.J
                 chunk = 256
                 R_j_r_chunks = []
+                n_chunks = -(-Nj // chunk)
+                print(f"Evaluating {Nj} radial modes in {n_chunks} chunks of {chunk}...", flush=True)
+                t_start = perf_counter()
                 for i in range(0, Nj, chunk):
                     chunk_result = eval_library(r, jax.tree.map(lambda x: x[i:i+chunk], eigenstate_lib.radial_eigenmode_params))
                     R_j_r_chunks.append(np.array(chunk_result))
+                    done = i // chunk + 1
+                    if done == 1 or done % 100 == 0 or done == n_chunks:
+                        elapsed = perf_counter() - t_start
+                        eta = elapsed / done * (n_chunks - done)
+                        print(f"    chunk {done}/{n_chunks} ({100 * done / n_chunks:.1f}%), "
+                              f"{elapsed / 60:.1f} min elapsed, ~{eta / 60:.1f} min left", flush=True)
 
                 R_j_r = np.concatenate(R_j_r_chunks, axis=1)
 
@@ -201,6 +244,7 @@ for m22 in m22_list:
                 np.savez(r_j_r_fname,
                         R_j_r=R_j_r.astype(np.float32),
                         l=l, E=E, aj_2=aj_2, total_mass=np.float64(total_mass),
+                        L_full=np.int64(L_full), l_cap=np.int64(l_cap),
                         rmin=rmin, rmax=rmax, **cache_params)
                 with open(pkl_fname, 'wb') as f:
                     pickle.dump({'eigenstate_lib': eigenstate_lib, 'wavefunction_params': wavefunction_params}, f)

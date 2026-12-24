@@ -1,5 +1,6 @@
 from typing import NamedTuple
 import hashlib
+import time
 
 import jax
 import jax.numpy as jnp
@@ -183,13 +184,45 @@ def init_wavefunction_params(
             failed=not state.failed_linesearch,
         )
 
-    while (state.error > tol[-1]) & jnp.logical_or(
-        not lbfgs.stop_if_linesearch_fails, ~state.failed_linesearch
+    # maxiter was previously passed to LBFGS but never enforced by this manual
+    # loop, so a fit that plateaued just above tol ran forever.
+    maxiter = kwargs_solver["maxiter"]
+    progress_every = 1000
+    t_start = time.time()
+    while (
+        (state.error > tol[-1])
+        & jnp.logical_or(not lbfgs.stop_if_linesearch_fails, ~state.failed_linesearch)
+        & (int(state.iter_num) < maxiter)
     ):
         params, state = step(params, state, precomputed_quantities)
         if state.error <= tol[checkpoint_idx]:
             params_history[tol[checkpoint_idx].item()] = populate_model(state, params)
             checkpoint_idx += 1
+        if int(state.iter_num) % progress_every == 0:
+            print(
+                f"    LBFGS iter {int(state.iter_num)}: error={float(state.error):.3e} "
+                f"(tol {float(tol[-1]):.1e}), {time.time() - t_start:.0f}s",
+                flush=True,
+            )
+
+    if int(state.iter_num) >= maxiter and state.error > tol[-1]:
+        print(
+            f"    WARNING: LBFGS hit maxiter={maxiter} with error={float(state.error):.3e} "
+            f"> tol {float(tol[-1]):.1e}; storing last iterate.",
+            flush=True,
+        )
+    elif bool(state.failed_linesearch):
+        print(
+            f"    LBFGS stopped on failed line search at iter {int(state.iter_num)}, "
+            f"error={float(state.error):.3e}.",
+            flush=True,
+        )
+    else:
+        print(
+            f"    LBFGS converged at iter {int(state.iter_num)}, error={float(state.error):.3e}, "
+            f"{time.time() - t_start:.0f}s.",
+            flush=True,
+        )
 
     # Fail-safe store of last opt step in case line search fails before
     # checkpoint

@@ -108,7 +108,9 @@ class StellarSimTDep:
                  compute_dtype, use_multi_gpu=True, L_out_frac=1.0,
                  use_merged_solver=True, chunk_batch_size=None, frozen=False, sph_sym=False,
                  r_cut_kpc=None, particle_chunk_size=None, particle_batch_size=None,
-                 poten_every=10, precomp_file=None):
+                 poten_every=10, precomp_file=None, amplitude_phases=42,
+                 ic_density='auto', set_last_l_zero=False,
+                 massive_stars=False, M_stars=1e6, star_seed=42):
 
         self.gal_name = gal_name
         self.m22 = m22
@@ -141,10 +143,19 @@ class StellarSimTDep:
         self.frozen = bool(frozen)
         self.sph_sym = bool(sph_sym)
 
+        # Seed for the random phases given to every k-mode amplitude a_nlm
+        # (see Rho_lm_Builder.build_amplitudes). 42 is the seed every run
+        # used before this was configurable.
+        self.amplitude_phases = int(amplitude_phases)
+
+        # Seed for the stars' initial positions and velocities (see SimInit).
+        self.star_seed = int(star_seed)
+
         self.sharding = SM.ShardingManager(use_multi_gpu)
 
         self.sim_init = Sim_init.SimInit(m22, r_half, r_min, r_max_enclosing_frac, no_radius_bins, gal_name,
-                                         r_cut_kpc=r_cut_kpc, precomp_file=precomp_file)
+                                         r_cut_kpc=r_cut_kpc, precomp_file=precomp_file,
+                                         star_seed=self.star_seed)
 
         # SimInit's own methods (Run_initialisation, Setup_rebound, Particle_ICs, ...)
         # expect these on self - set them here rather than in SimInit.__init__
@@ -162,10 +173,26 @@ class StellarSimTDep:
         # r_chunk_size chunk, so it needs to know the chunk size.
         self.sim_init.r_chunk_size = r_chunk_size
 
+        # massive_stars=False: massless tracers, the original behaviour.
+        # massive_stars=True: each star has mass M_stars / no_of_particles
+        # (M_stars = total stellar mass, Msun), rebound adds softened N-body
+        # gravity between them, and the ICs are built in halo + stars.
+        # See SimInit.Configure_self_gravity.
+        self.massive_stars = bool(massive_stars)
+        self.M_stars = M_stars
+        self.sim_init.massive_stars = self.massive_stars
+        self.sim_init.M_stars = M_stars
+
         self.rho_builder = Building_rho_lms.Rho_lm_Builder(
             self.sim_init, self.sharding, compute_dtype, r_chunk_size, ramp_time,
             frozen=self.frozen, sph_sym=self.sph_sym,
             particle_chunk_size=particle_chunk_size,
+            amplitude_phases=self.amplitude_phases,
+            # 'auto' | 'static' | 'realised': density the stellar ICs are
+            # built in. See Rho_lm_Builder.ic_ramp_frac.
+            ic_density=ic_density,
+            # Zero every m of the top l in the force's rho_lms (numerics test).
+            set_last_l_zero=set_last_l_zero,
         )
         # Particle_ICs() builds the static density via self.Rho_lm_builder.
         self.sim_init.Rho_lm_builder = self.rho_builder
@@ -214,7 +241,11 @@ class StellarSimTDep:
             # be part of the tag - otherwise a truncated run resumes from, and
             # overwrites, a full-grid one.
             mode_tag = (('_frozen_' if self.frozen else '') + ('_sphsym_' if self.sph_sym else '')
-                        + ('' if self.r_cut_kpc is None else f'_rcut{self.r_cut_kpc:g}_'))
+                        + ('' if self.r_cut_kpc is None else f'_rcut{self.r_cut_kpc:g}_')
+                        + ('' if self.amplitude_phases == 42 else f'_phases{self.amplitude_phases}_')
+                        + ('' if self.star_seed == 42 else f'_stars{self.star_seed}_')
+                        + ('_lastlzero_' if self.rho_builder.set_last_l_zero else '')
+                        + (f'_massive_M{self.M_stars:g}_' if self.massive_stars else ''))
             checkpoint_dir = os.path.join(
                 '/gpfs/home/jd925/Adding_stellar_masses', "Checkpoints", f"checkpoints_{mode_tag}m22_{self.m22:g}_r0_{self.r_half:g}_Lout_{self.sim_init.L_out_frac:g}"
             )
@@ -229,7 +260,8 @@ class StellarSimTDep:
         # None until the first build. Only the frozen path reads it.
         self._rho_lms_step = None
 
-        print(f"Run mode: frozen={self.frozen}, sph_sym={self.sph_sym}, r_cut_kpc={self.r_cut_kpc}")
+        print(f"Run mode: frozen={self.frozen}, sph_sym={self.sph_sym}, r_cut_kpc={self.r_cut_kpc}, "
+              f"amplitude_phases={self.amplitude_phases}, star_seed={self.star_seed}")
 
         start = time()
         self.sim_init.Run_initialisation()  # also triggers self.rho_builder.initialise() via Particle_ICs
@@ -281,8 +313,12 @@ class StellarSimTDep:
         # array per particle instead builds 1000 single-element gathers and
         # blocks on each of them.
         phi_at_parts = np.asarray(phi_at_parts)
+        if self.massive_stars:
+            phi_self = self.sim_init.Self_potential_at_particles([p.r_pos for p in particles])
         for i, particle in enumerate(particles):
             particle.potential_energy.append(float(phi_at_parts[i]))
+            if self.massive_stars:
+                particle.self_potential_energy.append(float(phi_self[i]))
             particle.Create_V_array(self.sim_init.no_time_steps)
 
         self.maximum_rho_00 = [jnp.max(jnp.abs(self.rho_builder.rho_lms[:, 0, self.sim_init.L_max_out - 1]))]
@@ -372,8 +408,12 @@ class StellarSimTDep:
                 r_pos_sphs_new = jnp.array([p.r_pos_sph for p in particles])
                 _, _, _, phi_at_parts = self.acc_calculator.construct_acc_master_func(r_pos_sphs_new, poten=True)
                 phi_at_parts = np.asarray(phi_at_parts)
+                if self.massive_stars:
+                    phi_self = self.sim_init.Self_potential_at_particles([p.r_pos for p in particles])
                 for i, particle in enumerate(particles):
                     particle.potential_energy.append(float(phi_at_parts[i]))
+                    if self.massive_stars:
+                        particle.self_potential_energy.append(float(phi_self[i]))
 
             self.time_step += 1
 

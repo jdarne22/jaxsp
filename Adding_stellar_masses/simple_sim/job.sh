@@ -1,9 +1,9 @@
 #!/bin/bash
-#PBS -N varying_r0
+#PBS -N vary_phases
 #PBS -l select=1:ncpus=8:mem=512gb:ngpus=2:gpu_type=A100
 #PBS -l walltime=72:00:00
-#PBS -o /gpfs/home/jd925/Adding_stellar_masses/simple_sim/logs/job_varying_r0_output.log
-#PBS -e /gpfs/home/jd925/Adding_stellar_masses/simple_sim/logs/job_varying_r0_error.log
+#PBS -o /gpfs/home/jd925/Adding_stellar_masses/simple_sim/logs/job_vary_phases_output.log
+#PBS -e /gpfs/home/jd925/Adding_stellar_masses/simple_sim/logs/job_vary_phases_error.log
 
 
 ulimit -s 524288
@@ -33,5 +33,4 @@ export XLA_FLAGS="--xla_gpu_deterministic_ops=true"
 
 
 
-
-python -u $WORKDIR/Running_sims.py 2>&1 | tee $WORKDIR/logs/live_varying_r0_output.log
+python -u $WORKDIR/Running_sims.py 2>&1 | tee $WORKDIR/logs/live_vary_phases_output.log

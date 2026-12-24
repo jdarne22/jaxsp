@@ -1,0 +1,19 @@
+[CudaDevice(id=0)]
+E1224 05:31:16.566441  982650 numa_hwloc.cc:121] Call to hwloc_set_cpubind() failed: Invalid argument [22]
+[CudaDevice(id=0)]
+[gravsphere2] GS2_OBJECT = Seg2 -> from initialise_Seg2 import *
+[initialise_Seg2] N = 25 tracers from Seg2_Rproj_vlos_vloserr.txt, individual = True, output -> Output/Segue2/
+/gpfs/home/jd925/GravSphere2/Output/Segue2_new_priors/
+Precomputing for m22=10000, R_bin=1000, draw=1...
+cNFWtides_params: [2.94028697e+06 3.34959500e+01 6.08382346e-01 4.25451152e-02
+ 2.21503627e+01 5.37070592e+00]
+Initializing density parameters...
+Initializing potential parameters...
+Initializing eigenstate library...
+  Full library has L = 3141 (l = 0..3140); building only l < 628 (L_out_frac_cap = 0.1)
+  eigenstate_lib.J=1501458, J % 1 devices = 0
+Initializing wavefunction parameters...
+    LBFGS iter 1000: error=8.142e-06 (tol 1.0e-07), 38s
+    LBFGS iter 2000: error=5.818e-06 (tol 1.0e-07), 72s
+    LBFGS iter 3000: error=1.066e-06 (tol 1.0e-07), 107s
+    LBFGS converged at iter 3660, error=9.669e-08, 130s.

@@ -1,9 +1,9 @@
 #!/bin/bash
-#PBS -N S2_off_heating
+#PBS -N massive_test
 #PBS -l select=1:ncpus=8:mem=512gb:ngpus=2:gpu_type=A100
 #PBS -l walltime=72:00:00
-#PBS -o /gpfs/home/jd925/Adding_stellar_masses/simple_sim/logs/job_S2_off_heating_output.log
-#PBS -e /gpfs/home/jd925/Adding_stellar_masses/simple_sim/logs/job_S2_off_heating_error.log
+#PBS -o /gpfs/home/jd925/Adding_stellar_masses/simple_sim/logs/job_massive_test_output.log
+#PBS -e /gpfs/home/jd925/Adding_stellar_masses/simple_sim/logs/job_massive_test_error.log
 
 
 ulimit -s 524288
@@ -32,8 +32,4 @@ export XLA_FLAGS="--xla_gpu_deterministic_ops=true"
 
 
 
-
-
-
-
-python -u $WORKDIR/Running_sims_off_heating.py 2>&1 | tee $WORKDIR/logs/live_S2_off_heating_output.log
+python -u $WORKDIR/Running_sims_massive.py 2>&1 | tee $WORKDIR/logs/live_massive_test.log

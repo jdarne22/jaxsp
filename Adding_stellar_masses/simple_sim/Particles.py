@@ -32,6 +32,10 @@ class Simulation_Particle:
         self.positions_xyz  = [[float(self.r_pos[0]), float(self.r_pos[1]), float(self.r_pos[2])]]
 
         self.potential_energy = []
+        # Softened star-star potential per unit mass, on the same cadence as
+        # potential_energy (which is the halo only). Stays empty unless the
+        # run has massive_stars=True.
+        self.self_potential_energy = []
         self.kinetic_energy = [1/2 * np.sum(self.v**2)]
         self.ang_mom = [np.linalg.norm(np.cross(self.r_pos, self.v))]
 

@@ -22,9 +22,33 @@ import Memory_speed_savers as MSS
 class Rho_lm_Builder:
 
     def __init__(self, sim_init, sharding, compute_dtype, r_chunk_size, ramp_time,
-                 frozen=False, sph_sym=False, particle_chunk_size=None):
+                 frozen=False, sph_sym=False, particle_chunk_size=None,
+                 amplitude_phases=42, ic_density='auto', set_last_l_zero=False):
 
         self.sim_init = sim_init
+
+        # Numerics test: zero every m of the largest l (l = L_max_out - 1) in
+        # the rho_lms the force is computed from - both the background grid
+        # and the at-particle rows spliced into it - so an L_out_frac = 1 run
+        # sits one l short of the full bandwidth. The l = 0 monopole the ICs
+        # are built from is untouched.
+        self.set_last_l_zero = bool(set_last_l_zero)
+
+        # Which density the stars' initial conditions are put in equilibrium
+        # with (see ic_ramp_frac):
+        #   'auto'     - follow the ramp: realised if ramp_time == 0, static
+        #                otherwise. The original behaviour.
+        #   'static'   - the time-averaged density sum_j |a_j|^2 |R_j|^2,
+        #                whatever ramp_time is (Dalal-style ICs).
+        #   'realised' - the step-0 realisation of the wavefunction, with its
+        #                interference terms, whatever ramp_time is.
+        if ic_density not in ('auto', 'static', 'realised'):
+            raise ValueError(
+                f"ic_density must be 'auto', 'static' or 'realised', got {ic_density!r}")
+        self.ic_density = ic_density
+
+        # PRNG seed for the random phase on each k-mode amplitude.
+        self.amplitude_phases = int(amplitude_phases)
         self.sharding = sharding
 
         # ---- run modes ----
@@ -85,7 +109,7 @@ class Rho_lm_Builder:
         k-mode - 5.7 GB at m22 = 100 - so it is built on the CPU device and
         stays in host RAM until the one device_put at the end.
         """
-        self.build_amplitudes()
+        self.build_amplitudes(seed=self.amplitude_phases)
         self.prepare_R_j_r()
 
         # Which radial modes belong to which l. Pure numpy, and the only
@@ -130,28 +154,127 @@ class Rho_lm_Builder:
         full-length temporary - two of them in complex128 - which is ~68 GB of
         intermediates to produce a 5.7 GB result.
         """
-        l = np.asarray(self.sim_init.l)
+        self.amplitudes = self._draw_amplitudes(self.sim_init.l, self.sim_init.aj_2, seed)
+
+    def _draw_amplitudes(self, l, aj_2, seed):
+        """
+        Amplitudes for the radial modes (l, aj_2), which must be a leading
+        slice of the full, unpruned library sim_init.l_full.
+
+        The random phases are always drawn over the FULL library's k-modes and
+        then cut down to the leading n_k_modes. Pruning keeps l < L_max_out and
+        the library is sorted by l, so the kept radial modes - and therefore
+        their k-modes - are exactly a prefix of the full set. Drawing over the
+        full set means every surviving k-mode carries the same phase whatever
+        L_out_frac is, so a pruned run is the same realisation minus its high-l
+        modes, and the initial conditions (built from the full library by
+        full_library_initial_monopole) sit in that same realisation. Drawing
+        over only the kept modes would hand each L_out_frac an unrelated
+        interference pattern.
+
+        At L_out_frac = 1 nothing is pruned, n_k_modes == n_k_full, and this is
+        bit-identical to the old draw.
+        """
+        l = np.asarray(l)
         k_modes_per_radial_mode = 2 * l.astype(np.int64) + 1
         n_k_modes = int(k_modes_per_radial_mode.sum())
+
+        l_full = np.asarray(self.sim_init.l_full)
+        if l.shape[0] > l_full.shape[0] or not np.array_equal(l, l_full[:l.shape[0]]):
+            raise ValueError(
+                "radial modes are not a leading slice of the full library - the "
+                "shared-phase draw relies on pruning keeping a prefix of l_full.")
+        n_k_full = int((2 * l_full.astype(np.int64) + 1).sum())
 
         # |a_j|^2 is a property of the radial mode, so every one of its 2l+1
         # k-modes shares it. np.repeat spells that out directly; the old code
         # did the same thing as a gather through a per-k-mode parent index,
         # which meant carrying that 2.9 GB index array around for no other
         # reason.
-        amplitude_sq_per_k_mode = np.repeat(
-            np.asarray(self.sim_init.aj_2), k_modes_per_radial_mode)
+        amplitude_sq_per_k_mode = np.repeat(np.asarray(aj_2), k_modes_per_radial_mode)
 
         @jax.jit
         def build(amplitude_sq):
             random_phase = jax.random.uniform(
-                jax.random.PRNGKey(seed), shape=(n_k_modes,),
-                minval=0.0, maxval=2.0 * jnp.pi)
+                jax.random.PRNGKey(seed), shape=(n_k_full,),
+                minval=0.0, maxval=2.0 * jnp.pi)[:n_k_modes]
             return (jnp.sqrt(amplitude_sq) * jnp.exp(1j * random_phase)).astype(
                 self.compute_dtype)
 
         with jax.default_device(jax.devices('cpu')[0]):
-            self.amplitudes = np.asarray(build(amplitude_sq_per_k_mode))
+            return np.asarray(build(amplitude_sq_per_k_mode))
+
+    def full_library_initial_monopole(self):
+        """
+        The step-0 spherically averaged density of the FULL, unpruned mode
+        library, for the stars' initial conditions. Must be called before
+        SimInit.Prune_radial_modes, while sim_init.l / aj_2 / R_j_r still hold
+        every mode.
+
+        This is what makes the ICs independent of L_out_frac. initial_rho_monopole
+        works off the pruned library at bandwidth L_max_out, so it moves with
+        L_out_frac twice over: pruning drops the l >= L_max_out modes' mass, and
+        an L_max_out below 2L - 1 cannot represent |psi|^2 exactly, so the
+        forward SHT aliases into rho_00.
+
+        No SHT is needed here at all. By Parseval on the sphere,
+
+            (1/4pi) * integral |psi|^2 dOmega = (1/4pi) * sum_lm |psi_lm(r)|^2
+
+        so the realised monopole is exact from the psi_lm alone. Each l's
+        psi_lm is formed and squared in turn, so the (n_radii, n_lm) array is
+        never held. Runs on the host in float64.
+
+        (1 - f) * static + f * realised, f = ic_ramp_frac(): the same ramp
+        convention as initial_rho_monopole unless ic_density overrides it, in
+        which case the ICs deliberately differ from the step-0 field. sph_sym does not enter, since it
+        leaves the monopole untouched, and frozen does not either, since step 0
+        is t = 0 whichever mode the run is in.
+        """
+        l = np.asarray(self.sim_init.l)
+        if l.shape[0] != np.asarray(self.sim_init.l_full).shape[0]:
+            raise RuntimeError(
+                "full_library_initial_monopole ran after radial-mode pruning - it "
+                "must run on the full library.")
+
+        R_j_r = np.asarray(self.sim_init.R_j_r)        # (n_radii, n_modes), host
+        aj_2 = np.asarray(self.sim_init.aj_2, dtype=np.float64)
+        total_mass = float(self.sim_init.total_mass)
+        ramp_frac = float(self.ic_ramp_frac())
+        n_radii = R_j_r.shape[0]
+
+        weight_j = aj_2 * (2.0 * l.astype(np.float64) + 1.0) / (4.0 * np.pi)
+
+        rho_static = np.zeros(n_radii)
+        rho_full = np.zeros(n_radii)
+
+        # No realised term to build with a ramp: skip drawing the amplitudes.
+        amplitudes = (self._draw_amplitudes(l, aj_2, self.amplitude_phases)
+                      if ramp_frac > 0.0 else None)
+
+        groups = MSS.group_radial_modes_by_l(l)
+        for l_val, first_mode, n_modes, first_amp in zip(*groups):
+            modes = slice(first_mode, first_mode + n_modes)
+            R_at_l = R_j_r[:, modes].astype(np.float64)
+
+            rho_static += (R_at_l ** 2) @ weight_j[modes]
+
+            if amplitudes is not None:
+                m_width = 2 * l_val + 1
+                a = amplitudes[first_amp:first_amp + n_modes * m_width].reshape(n_modes, m_width)
+                # Two real matmuls: R is real, so this avoids numpy promoting
+                # R_at_l to complex.
+                psi_re = R_at_l @ a.real.astype(np.float64)
+                psi_im = R_at_l @ a.imag.astype(np.float64)
+                rho_full += np.sum(psi_re ** 2 + psi_im ** 2, axis=1) / (4.0 * np.pi)
+
+        rho_mono = total_mass * ((1.0 - ramp_frac) * rho_static + ramp_frac * rho_full)
+
+        print(f"Initial-condition monopole built from the full library: "
+              f"{l.shape[0]} radial modes, l = 0 .. {int(l.max())} "
+              f"(ic_density = {self.ic_density}, ramp_frac = {ramp_frac:g}).")
+
+        return jnp.asarray(rho_mono, dtype=jnp.float64)
 
     def prepare_R_j_r(self):
         """
@@ -257,6 +380,24 @@ class Rho_lm_Builder:
         """
         return 1.0 if not self.ramp_time else 0.0
 
+    def ic_ramp_frac(self):
+        """
+        The blend fraction the stellar ICs are built at: 0 = static
+        (time-averaged) density, 1 = the realised step-0 density.
+
+        'auto' ties it to the ramp via initial_ramp_frac(), so the ICs match
+        the field the stars feel at step 0. 'static' and 'realised' break that
+        tie on purpose. In particular 'static' with ramp_time == 0 starts the
+        stars in equilibrium with the time average and then integrates them in
+        the full realised field from the first step - Dalal's setup. Expect an
+        initial transient in the core, where the two densities differ.
+        """
+        if self.ic_density == 'static':
+            return 0.0
+        if self.ic_density == 'realised':
+            return 1.0
+        return self.initial_ramp_frac()
+
     def phase_for_step(self, time_step):
         """
         e^{-i E_j t}: how far each radial mode's wavefunction has rotated in
@@ -302,7 +443,7 @@ class Rho_lm_Builder:
         self.current_phase = phase
         self.current_ramp_frac = jnp.float64(ramp_frac)
 
-        return MSS.build_sphht_rho_lms_jit(
+        rho_lms = MSS.build_sphht_rho_lms_jit(
             self.R_j_r_fixed, phase.astype(self.compute_dtype),
             self.amplitudes,
             self.sim_init.lm_pairs, self.sim_init.total_mass,
@@ -314,6 +455,16 @@ class Rho_lm_Builder:
             out_sharding=self.sharding.shard_l,
             sph_sym=self.sph_sym,
         )
+        return self._zero_last_l(rho_lms)
+
+    def _zero_last_l(self, rho_lms):
+        """
+        rho_lms is indexed [row, l, m + (L_out - 1)]; with set_last_l_zero,
+        set every m of l = L_out - 1 to zero. No-op otherwise.
+        """
+        if not self.set_last_l_zero:
+            return rho_lms
+        return rho_lms.at[:, -1, :].set(0)
 
     def initial_rho_monopole(self):
         """
@@ -429,7 +580,7 @@ class Rho_lm_Builder:
         # `amplitudes`. This one is ~49 MB, so lowering it into the enclosing
         # module as a constant is harmless - the rule exists for the multi-GB
         # arrays, which blow past protobuf's 2 GB message limit.
-        return MSS.compute_rho_lm_at_particles_sphht_jit(
+        rho_lm_at_particles = MSS.compute_rho_lm_at_particles_sphht_jit(
             R_j_at_particles, phase_in_compute_dtype, amplitudes,
             self.sim_init.lm_pairs, self.sim_init.total_mass,
             self.sht_precomputes,
@@ -438,3 +589,4 @@ class Rho_lm_Builder:
             p_chunk=self.particle_chunk_size,
             sph_sym=self.sph_sym,
         )
+        return self._zero_last_l(rho_lm_at_particles)

@@ -33,7 +33,7 @@ ramp_time = 0
 L_out_frac = 0.5
 
 m22 = 1000
-R0_list = [0.03, 0.04]
+R0 = 0.001
 
 
 r_cut_kpc = None #kpc
@@ -46,6 +46,13 @@ no_radius_bins = 1000
 # Both False is a normal time-dependent, anisotropic run.
 frozen = False
 sph_sym = False
+
+# Seed for the random phases on the wave amplitudes a_nlm. 42 is the original
+# default; any other integer gives a new realisation of the halo (and gets a
+# phases<N>_ tag in the checkpoint directory so it doesn't resume a 42 run).
+amplitude_phases_list = [43, 44, 45, 46]
+
+ic_density = 'static'
 
 # Modes per chunk in the Poisson solve's (l, m) loop. 
 l_band_size = 128
@@ -69,7 +76,7 @@ compute_dtype = jnp.complex64
 
 precomp_file = 'm22_1000_rbins_1000'
 
-for R0 in R0_list:
+for amplitude_phases in amplitude_phases_list:
 
     print(f'Completing sim with: m22 = {m22}, R0 = {R0}, dt = {dt_override}, L_out_frac = {L_out_frac}, r_cut = {r_cut_kpc}')
 
@@ -78,15 +85,17 @@ for R0 in R0_list:
                                 r_max_enclosing_frac = 0.99, no_radius_bins = no_radius_bins, dt_override = dt_override, ramp_time=ramp_time,
                                 r_chunk_size=r_chunk_size, l_band_size=l_band_size, compute_dtype=compute_dtype,
                                 use_multi_gpu=use_multi_gpu, L_out_frac=L_out_frac, chunk_batch_size=chunk_batch_size,
-                                frozen=frozen, sph_sym=sph_sym, r_cut_kpc=r_cut_kpc,
-                                particle_chunk_size=particle_chunk_size, precomp_file=precomp_file, particle_batch_size=particle_batch_size)
+                                frozen=frozen, sph_sym=sph_sym, amplitude_phases=amplitude_phases, r_cut_kpc=r_cut_kpc,
+                                particle_chunk_size=particle_chunk_size, precomp_file=precomp_file, particle_batch_size=particle_batch_size, ic_density=ic_density)
 
     # Keep frozen / sph_sym / truncated runs in their own checkpoint directory -
     # otherwise they resume from, and overwrite, a normal run's checkpoints.
     mode_tag = (('frozen_' if frozen else '') + ('sphsym_' if sph_sym else '')
-                + ('' if r_cut_kpc is None else f'rcut{r_cut_kpc:g}_'))
+                + ('' if r_cut_kpc is None else f'rcut{r_cut_kpc:g}_')
+                + ('' if amplitude_phases == 42 else f'phases{amplitude_phases}_')
+                + ('' if ic_density == 'auto' else f'IC{ic_density}_'))
 
     sim.run_simulation(checkpoint_every=100,
-    checkpoint_dir=f'/gpfs/home/jd925/Adding_stellar_masses/Checkpoints/{gal_name}/Varying_R_0/checkpoints_{mode_tag}m22_{m22}_r0_{R0}_Lout_{L_out_frac}_dt_{dt_override}')
+    checkpoint_dir=f'/gpfs/home/jd925/Adding_stellar_masses/Checkpoints/{gal_name}/Varying_amplitude_phases/checkpoints_{mode_tag}m22_{m22}_r0_{R0}_Lout_{L_out_frac}_dt_{dt_override}')
 
 
