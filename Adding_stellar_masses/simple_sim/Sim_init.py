@@ -11,6 +11,11 @@ import Maths_funcs as MF
 import Memory_speed_savers as MSS
 import Particles as Part
 
+# L_out_frac never cuts below this many l values (l = 0..MIN_L_MODES-1), or all the l values
+# in the precomputed file if it holds fewer. Must match L_min_modes in
+# Generating_m22_functions_SegII_LHS.py, which applies the same floor when building the file.
+MIN_L_MODES = 10
+
 
 class SimInit:
 
@@ -269,11 +274,18 @@ class SimInit:
             print(f"Precomputed library is l-capped: holds l < {self.l_cap} of the full L = {L}.")
 
         L_max_out_full = 2 * L - 1
+        L_floor = min(MIN_L_MODES, self.l_cap)
 
         if self.L_out_frac < 1.0:
             L_max_out = int(round(self.L_out_frac * L_max_out_full))
             print(f"SphHT bandwidth truncated by L_out_frac={self.L_out_frac}: "
                   f"L_max_out = {L_max_out} (natural 2L-1 = {L_max_out_full}, floor L = {L})")
+
+            # Small halos have few l values, so a fraction of them can leave almost no
+            # angular structure.
+            if L_max_out < L_floor:
+                print(f"L_max_out {L_max_out} is below the minimum of {L_floor} l modes; raising it to {L_floor}.")
+                L_max_out = L_floor
         else:
             L_max_out = L_max_out_full
 
@@ -291,8 +303,14 @@ class SimInit:
 
             if L_max_out % n_dev != 0:
                 L_aligned = (L_max_out // n_dev) * n_dev
+                direction = "down"
+                # Rounding down must not undo the floor. Rounding up past l_cap is fine: the
+                # library has no modes there, so it only widens the SHT bandwidth.
+                if L_aligned < L_floor:
+                    L_aligned += n_dev
+                    direction = "up"
                 print(f"L_max_out {L_max_out} not divisible by {n_dev} devices; "
-                      f"rounding down to {L_aligned} for L-sharding.")
+                      f"rounding {direction} to {L_aligned} for L-sharding.")
                 L_max_out = L_aligned
 
         self.L_max_out = L_max_out

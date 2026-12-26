@@ -64,6 +64,8 @@ def eval_interp1d(x, interpolation_params):
         - interpolation_params.a
     )
     ix = jnp.atleast_1d(jnp.array(x // interpolation_params.dx, int))
+    # Rounding at ub can give an index one past the last cell; keep it in the table.
+    ix = jnp.clip(ix, 0, interpolation_params.f.shape[0] - 4)
     ratx = x / interpolation_params.dx - (ix + 0.5)
     asx = A + ratx * (B + ratx * (C + ratx * D))
     return jnp.dot(dynamic_slice(interpolation_params.f, ix, (4,)), asx)
